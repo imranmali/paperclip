@@ -3,7 +3,13 @@ import { createDb } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { isTransientDbConnectionError, retryIdempotentDatabaseOperation } from "../database-retry.js";
+import {
+  isTransientDbConnectionError,
+  isTransientDbReadError,
+  retryIdempotentDatabaseOperation,
+  retryIdempotentDatabaseReadOnce,
+} from "../database-retry.js";
+import { skillAccessService } from "../services/skill-access.js";
 
 /**
  * When a database host resolves to several addresses, Node tries each one and
@@ -41,6 +47,39 @@ describe("socket-level database connection failures", () => {
     // Sentry PAPERCLIP-BACKEND-B5: postgres.js `nextWrite` failed with EPIPE.
     const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
     expect(isTransientDbConnectionError(new Error("Failed query: select 1", { cause: epipe }))).toBe(true);
+  });
+
+  it.each(["08006", "55P03", "57014", "57P01"])("treats %s as a transient read failure", (code) => {
+    const driver = Object.assign(new Error(`database failure ${code}`), { code });
+    expect(isTransientDbReadError(new Error("Failed query: select 1", { cause: driver }))).toBe(true);
+  });
+
+  it("retries the project skill binding read once", async () => {
+    let calls = 0;
+    const bindings = [{ sourceId: "source-1", projectId: "project-1" }];
+    const db = { select: () => ({ from: () => ({ where: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const driver = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+        throw new Error("Failed query: select source_id, project_id from project_skill_sources", { cause: driver });
+      }
+      return bindings;
+    } }) }) };
+    await expect(skillAccessService(db as never).projectIds("company-1")).resolves.toEqual(bindings);
+    expect(calls).toBe(2);
+  });
+
+  it("rethrows the first failure if the retry reaches an aborted transaction", async () => {
+    const firstDriver = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const first = new Error("Failed query: select 1", { cause: firstDriver });
+    const aborted = Object.assign(new Error("current transaction is aborted"), { code: "25P02" });
+    let calls = 0;
+    const failure = await retryIdempotentDatabaseReadOnce(async () => {
+      calls += 1;
+      throw calls === 1 ? first : aborted;
+    }).then(() => null, (error: unknown) => error);
+    expect(failure).toBe(first);
+    expect(calls).toBe(2);
   });
 
   it("retries a read whose connection attempt timed out on every resolved address", async () => {

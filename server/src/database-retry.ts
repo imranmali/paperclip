@@ -20,6 +20,16 @@ const transientDbConnectionCodes = new Set([
   "EAI_AGAIN",
 ]);
 
+const transientDbReadSqlStates = new Set([
+  "40001",
+  "40P01",
+  "55P03",
+  "57014",
+  "57P01",
+  "57P02",
+  "57P03",
+]);
+
 function hasDbConnectionErrorCode(error: unknown, matches: (code: string) => boolean): boolean {
   for (let current: unknown = error; current instanceof Error; current = current.cause) {
     const code = (current as { code?: unknown }).code;
@@ -30,6 +40,37 @@ function hasDbConnectionErrorCode(error: unknown, matches: (code: string) => boo
 
 export function isTransientDbConnectionError(error: unknown): boolean {
   return hasDbConnectionErrorCode(error, (code) => transientDbConnectionCodes.has(code));
+}
+
+export function databaseErrorCode(error: unknown): string | null {
+  for (let current: unknown = error; current instanceof Error; current = current.cause) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && (/^[0-9A-Z]{5}$/.test(code) || transientDbConnectionCodes.has(code))) return code;
+  }
+  return null;
+}
+
+export function isTransientDbReadError(error: unknown): boolean {
+  const code = databaseErrorCode(error);
+  return code !== null && (code.startsWith("08") || transientDbReadSqlStates.has(code)
+    || transientDbConnectionCodes.has(code));
+}
+
+export function isDatabaseQueryError(error: unknown): boolean {
+  return error instanceof Error && /^Failed query:/i.test(error.message) && databaseErrorCode(error) !== null;
+}
+
+export async function retryIdempotentDatabaseReadOnce<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (firstError) {
+    if (!isTransientDbReadError(firstError)) throw firstError;
+    try {
+      return await run();
+    } catch {
+      throw firstError;
+    }
+  }
 }
 
 /**
